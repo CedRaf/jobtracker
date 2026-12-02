@@ -17,6 +17,7 @@ import { flagTone } from '../lib/flags'
 import { runState } from '../lib/analytics'
 import { dateTime, dayTime, errorText, fromNow } from '../lib/format'
 import { entryRank, useEntryLevel, type EntryLevel } from '../lib/entryLevel'
+import { compareFirstSeen } from '../lib/jobOrder'
 import { LastVisitContext } from '../lib/lastVisit'
 import { SHOW_MATCH_SCORE } from '../lib/settings'
 
@@ -69,7 +70,7 @@ export function JobsPage() {
     const matching = new Set(applyFilters(inTab, filters, lastVisit, isEntry).map(jobKeyString))
     const listed = inTab.filter((j) => matching.has(jobKeyString(j)) || kept.has(jobKeyString(j)))
     const direction = sortOrder === 'ascend' ? 1 : -1
-    const byDate = (a: Job, b: Job) => (sortOrder ? direction * (Date.parse(a.first_seen) - Date.parse(b.first_seen)) : 0)
+    const byDate = (a: Job, b: Job) => (sortOrder ? direction * compareFirstSeen(a, b) : 0)
     const byEntry = (a: Job, b: Job) => entryRank(entryLevelOf(a)) - entryRank(entryLevelOf(b))
     return listed.sort((a, b) => (entryFirst ? byEntry(a, b) : 0) || byDate(a, b))
   }, [inTab, filters, lastVisit, kept, sortOrder, entryFirst, entryLevelOf])
