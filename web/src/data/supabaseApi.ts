@@ -70,7 +70,12 @@ export function createSupabaseApi(url: string, publishableKey: string): DataApi 
         supabase
           .from('jobs')
           .select(JOB_COLUMNS)
+          // A scrape's jobs share first_seen: break ties on columns edits never
+          // change, so starring or a note doesn't move a job (see lib/jobOrder.ts).
           .order('first_seen', { ascending: false })
+          .order('posted_at', { ascending: false, nullsFirst: false })
+          .order('source', { ascending: false })
+          .order('external_id', { ascending: false })
           .range(from, to)
           .returns<Job[]>(),
       ),
