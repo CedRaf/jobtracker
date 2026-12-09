@@ -1,4 +1,9 @@
-name: JobStreet + LinkedIn + Himalayas scraper
+name: LinkedIn + Himalayas scraper
+
+# JobStreet doesn't run here: its Cloudflare check blocks GitHub's runners and
+# headless browsers, so it runs on a PC instead (scraper/run_jobstreet.bat,
+# started by Windows Task Scheduler; docs/JOBSTREET_LOCAL_SETUP.md). A
+# `sources` of "jobstreet" alone therefore runs nothing here.
 
 on:
   # No cron schedule: GitHub started scheduled runs hours late. Supabase's
@@ -48,13 +53,6 @@ jobs:
       # Runners start empty each time. The seen list comes from Supabase
       # (sinks.known_listings); this cache file is only used alongside it, and
       # alone for runs without credentials.
-      - name: Restore seen job IDs
-        uses: actions/cache/restore@v4
-        with:
-          path: scraper/data/seen_ids.json
-          key: seen-ids-${{ github.run_id }}
-          restore-keys: seen-ids-
-
       - name: Restore seen LinkedIn job IDs
         uses: actions/cache/restore@v4
         with:
@@ -71,17 +69,6 @@ jobs:
 
       # Each site's step runs only if `sources` names it (or is blank). A site
       # switched off on the dashboard also exits on its own when started.
-      - name: Run scraper
-        if: ${{ inputs.sources == '' || contains(format(',{0},', inputs.sources), ',jobstreet,') }}
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          LIMIT: ${{ inputs.limit }}
-          DISPATCH_ID: ${{ inputs.dispatch_id }}
-        working-directory: scraper
-        run: python scraper.py ${LIMIT:+--limit "$LIMIT"}
-
-      # Same settings and timing as JobStreet; runs even if JobStreet failed.
       - name: Run LinkedIn scraper
         id: linkedin
         if: ${{ !cancelled() && (inputs.sources == '' || contains(format(',{0},', inputs.sources), ',linkedin,')) }}
@@ -134,13 +121,6 @@ jobs:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         working-directory: scraper
         run: python close_runs.py
-
-      - name: Save seen job IDs
-        if: always() && hashFiles('scraper/data/seen_ids.json') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: scraper/data/seen_ids.json
-          key: seen-ids-${{ github.run_id }}
 
       - name: Save seen LinkedIn job IDs
         if: always() && hashFiles('scraper/data/linkedin_seen_ids.json') != ''

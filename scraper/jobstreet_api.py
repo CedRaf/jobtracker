@@ -3,13 +3,26 @@ Thin client for the GraphQL endpoint the JobStreet PH website uses.
 
 - search(): one page of search results (JobSearchV7, same query the site sends)
 - job_details(): full description + whether applying goes to an external site
+
+Requests go through a real Chromium (Playwright), not `requests`: JobStreet's
+Cloudflare challenges every non-browser client (HTTP 403 "Just a moment...").
+new_session() opens the site once so the browser passes that check, then each
+query is a fetch() made from inside the page, same as the site's own calls.
+
+The window is visible on purpose: Cloudflare also blocks headless Chromium, so
+JobStreet runs on a PC with a logged-in user (run_jobstreet.bat, started by
+Windows Task Scheduler; docs/JOBSTREET_LOCAL_SETUP.md), not on GitHub Actions.
 """
 
+import atexit
+import json
+import logging
 import uuid
 
-import requests
+SITE = "https://ph.jobstreet.com"
+URL = f"{SITE}/graphql"
 
-URL = "https://ph.jobstreet.com/graphql"
+log = logging.getLogger(__name__)
 
 # Work arrangement ids used by the site's "Remote options" filter.
 WORK_ARRANGEMENT_REMOTE = "3"
@@ -55,17 +68,87 @@ class JobStreetError(Exception):
     pass
 
 
-def new_session() -> requests.Session:
-    session = requests.Session()
-    session.headers.update(HEADERS)
+# The browser sets user-agent, origin, referer and accept-language itself (a page
+# can't override them), so fetch() only gets the site-specific ones.
+_BROWSER_SETS = {"user-agent", "origin", "referer", "accept-language"}
+FETCH_HEADERS = {k: v for k, v in HEADERS.items() if k not in _BROWSER_SETS}
+
+# Runs in the page. Never throws: a network error or timeout comes back as status 0.
+_FETCH_JS = """async ({url, payload, headers, timeoutMs}) => {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {method: "POST", headers, body: JSON.stringify(payload),
+                                signal: ctl.signal, credentials: "include"});
+    return {status: r.status, text: await r.text()};
+  } catch (e) {
+    return {status: 0, text: String(e)};
+  } finally {
+    clearTimeout(timer);
+  }
+}"""
+
+CHALLENGE_TITLE = "Just a moment"
+
+
+class BrowserSession:
+    """A visible Chromium window on the JobStreet site; post() sends one GraphQL query."""
+
+    def __init__(self, timeout_s=30, challenge_wait_s=30):
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+
+        self.timeout_s = timeout_s
+        self._pw = sync_playwright().start()
+        try:
+            self._browser = self._pw.chromium.launch(headless=False)  # headless gets Cloudflare's 403
+            self._page = self._browser.new_page(locale="en-US")
+            self._page.goto(f"{SITE}/", wait_until="domcontentloaded", timeout=60_000)
+            try:
+                # Cloudflare's check finishes on its own and reloads the page.
+                self._page.wait_for_function(
+                    f"!document.title.includes({json.dumps(CHALLENGE_TITLE)})",
+                    timeout=challenge_wait_s * 1000)
+            except PlaywrightError:
+                # Carry on: the searches then fail with the 403 and collect() reports it.
+                log.warning("JobStreet still shows the Cloudflare check after %ds", challenge_wait_s)
+        except Exception:
+            self.close()
+            raise
+
+    def post(self, payload):
+        """Returns (status, body text). Status 0: the request itself failed."""
+        resp = self._page.evaluate(_FETCH_JS, {
+            "url": URL, "payload": payload, "headers": FETCH_HEADERS,
+            "timeoutMs": self.timeout_s * 1000,
+        })
+        return resp["status"], resp["text"]
+
+    def close(self):
+        """Safe to call more than once."""
+        browser, self._browser = getattr(self, "_browser", None), None
+        pw, self._pw = self._pw, None
+        for shut in (browser and browser.close, pw and pw.stop):
+            if shut:
+                try:
+                    shut()
+                except Exception:  # already gone; nothing to clean up
+                    pass
+
+
+def new_session() -> BrowserSession:
+    session = BrowserSession()
+    # scraper.scrape() has no close step (requests sessions don't need one);
+    # this shuts the browser down when the run ends.
+    atexit.register(session.close)
     return session
 
 
 def _post(session, payload):
-    resp = session.post(URL, json=payload, timeout=30)
-    if resp.status_code != 200:
-        raise JobStreetError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-    data = resp.json()
+    status, text = session.post(payload)
+    if status != 200:
+        raise JobStreetError(f"HTTP {status}: {text[:300]}")
+    data = json.loads(text)
     if data.get("errors"):
         raise JobStreetError(f"GraphQL errors: {data['errors']}")
     return data["data"]

@@ -36,10 +36,10 @@ Everything is hosted on free tiers, and nothing runs on your own machine.
    Supabase pg_cron, every 15 min       (each site's times: Rules → Schedule)
  dispatch_due_scrapers() ──"Run workflow" via GitHub API (pg_net)──▶ GitHub Actions: scraper.yml
  (logs to scraper_dispatches)        sources="jobstreet,…"          │
-                                                                    │ 1. python scraper.py      (JobStreet, if due)
-                                                                    │ 2. python LinkedIn_Scraper.py  (if due)
-                                                                    │ 3. python Himalayas_Scraper.py (if due)
+                                                                    │ 1. python LinkedIn_Scraper.py  (if due)
+                                                                    │ 2. python Himalayas_Scraper.py (if due)
                                                                     ▼
+   Windows Task Scheduler on your PC, 11:00 + 15:00 ── run_jobstreet.bat ── python scraper.py (JobStreet)
                       ┌──── reads the newest settings version ──── Supabase ◀── upsert jobs, filtered jobs,
                       │                                           (Postgres)     run log (secret key)
    job boards ◀── search + details ── scraper (rules.py)  ─────────────┘
@@ -133,6 +133,7 @@ web/                     the dashboard (Vite + React + TypeScript)
 
 ### 4.2 Source clients
 - **`jobstreet_api.py`:** POSTs to `https://ph.jobstreet.com/graphql` using the same queries the website sends (`search()` for 30 results a page; `job_details()` for the full description and whether applying goes off-site). It uses a remote-only filter for the "remote elsewhere" searches.
+  - **Through a real browser:** since 2026-12-07 JobStreet's Cloudflare check answers every non-browser client (plain `requests`, from any IP) and headless Chromium with HTTP 403 "Just a moment...". `new_session()` therefore opens a **visible** Chromium window (Playwright) on the site, waits for the check to pass, and sends each query as a `fetch()` from inside the page. This is why JobStreet runs on a PC, not GitHub Actions (section 7.1).
 - **`linkedin_api.py`:** reads LinkedIn's **logged-out** job pages (`jobs-guest` endpoints) and parses the HTML with BeautifulSoup, 10 cards a page. There's no login and no cookies. Logged out, LinkedIn doesn't expose the work arrangement, so it's guessed from the text (`rules.guess_work_arrangements`).
   - **Rate limiting:** an HTTP 429 is retried once, after `Retry-After` (clamped to 5–60 s, default 30 s). A second 429 raises `RateLimited`, and the scraper stops requesting for the rest of the run and keeps what it found.
 - **`himalayas_api.py`:** GETs `https://himalayas.app/jobs/api/search?q=<keyword>&country=PH&page=N`, Himalayas' public JSON API (20 jobs a page, no date filter). `country=PH` returns jobs open to the Philippines plus worldwide ones. Each result already has the full description, so there are no per-job requests and no details step. One retry on a 429, like LinkedIn.
@@ -212,7 +213,7 @@ The rules come from settings (section 4.5). How matching works is fixed in code:
   - **Company:** a leading "the" and trailing suffixes (Inc, Corp, Ltd, Pty, LLC, Philippines, …) are dropped, so "Hunt St Pty Ltd" matches "Hunt St".
   - No key (so no match) without both a title and a company.
 - **Deliberately exact-match, not fuzzy:** a missed duplicate costs a few seconds of review, but a wrong match hides a real job. `tests/test_duplicates.py` has cases for both, including different roles at the same company.
-- **The first site wins.** Whichever site's run finds a job first keeps it; a later site's copy is filtered, with the earlier site's name in the reason. Sites scheduled at the same time run in one workflow, in the order JobStreet → LinkedIn → Himalayas, each delivering before the next starts.
+- **The first site wins.** Whichever site's run finds a job first keeps it; a later site's copy is filtered, with the earlier site's name in the reason. Sites scheduled at the same time run in one workflow, LinkedIn then Himalayas, each delivering before the next starts. JobStreet runs on its own on your PC (section 7.1).
 - **Fail-safe:** the lookup reads every recent job and skips the run's own site in Python, not with `source=neq.…`, so it also works before a new source's enum migration is pushed. Any error just skips the cross-site check.
 - Checked against the real data on 2026-10-29: 1 cross-site duplicate among 223 kept jobs (the same Hunt St role on LinkedIn and JobStreet), and no wrong matches.
 
@@ -426,18 +427,20 @@ Components never call Supabase directly. Everything goes through one interface.
 ### 7.1 Scheduling
 - **GitHub's own cron ran hours late,** so `scraper.yml` has **no schedule**. Supabase starts it instead (section 5.3): each site has its own on/off switch and start times on **Rules → Schedule**, and every 15 minutes `pg_cron` starts the due sites through GitHub's "run workflow" API, passing them in the `sources` input. Setup: `docs/SCHEDULER_SETUP.md`.
 - **Why different times must be 30+ minutes apart:** `scraper.yml`'s concurrency group allows one running and one waiting run, and a newer waiting run *replaces* the older one. Close start times could silently drop a site's run; sites that share a time go into one run instead. Both validators enforce it.
+- **JobStreet is the exception:** it needs a visible browser window and a home connection (section 4.2), so it runs on your PC. Windows Task Scheduler starts `scraper/run_jobstreet.bat` at 11:00 and 15:00, only while you're logged on, and runs a missed start as soon as the PC is back. On Rules → Schedule, JobStreet stays switched on with no start times, so the database scheduler never starts it on GitHub. The dashboard's run button doesn't run it; double-click the batch file instead. Setup: `docs/JOBSTREET_LOCAL_SETUP.md`.
 - **History:** a Google Apps Script timer did this at fixed hours until 2026-11-03, when the database scheduler replaced it (the same day the Google Sheet output was retired). The Sheet is kept as an archive.
 
 ### 7.2 GitHub Actions
 - **`scraper.yml`**, one job (45-minute limit):
   1. restore the seen-ID caches;
-  2. JobStreet;
-  3. LinkedIn (30-minute step limit);
-  4. email the LinkedIn rate limit (`notify_blocked.py`, only when step 3 was rate-limited before any results): a short email from your Gmail to itself with the time, reason and run link. Without the Gmail secrets, or if Gmail refuses, it logs a warning and the run carries on;
-  5. Himalayas (10-minute step limit);
-  6. close unfinished runs (`close_runs.py`, always runs): replay run-log writes that failed, and mark rows a cancelled or timed-out step left `running` as `interrupted`;
-  7. save the caches;
-  8. upload the logs.
+  2. LinkedIn (30-minute step limit);
+  3. email the LinkedIn rate limit (`notify_blocked.py`, only when step 2 was rate-limited before any results): a short email from your Gmail to itself with the time, reason and run link. Without the Gmail secrets, or if Gmail refuses, it logs a warning and the run carries on;
+  4. Himalayas (10-minute step limit);
+  5. close unfinished runs (`close_runs.py`, always runs): replay run-log writes that failed, and mark rows a cancelled or timed-out step left `running` as `interrupted`;
+  6. save the caches;
+  7. upload the logs.
+
+  JobStreet isn't in it (section 7.1).
 
   Each site's step runs only if the `sources` input names it; blank (a manual run) means every site, and a switched-off site writes a skipped row and exits. The scheduler also passes `dispatch_id` (blank for manual runs).
 - Its secrets are `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, plus optional `GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD` for the rate-limit email (an app password from myaccount.google.com/apppasswords; needs 2-Step Verification).
@@ -532,7 +535,7 @@ Counts are test **cases**; table-driven tests count each input. CI runs both on 
 
 ## 11. Known limitations and gotchas
 
-- **LinkedIn may give partial results** on days its rate limiting is strict (shared GitHub IPs). JobStreet runs first and isn't affected. If most runs get blocked, the next step is running LinkedIn from a less-shared IP.
+- **LinkedIn may give partial results** on days its rate limiting is strict (shared GitHub IPs). If most runs get blocked, the next step is running LinkedIn from a less-shared IP.
 - **The seen-ID lists live in the GitHub Actions cache,** not the database. A cache miss just means a run re-checks jobs; nothing is duplicated. Replacing it with a database lookup is a Phase 4 item.
 - **The home city (Cebu) is fixed in code** (`rules.is_cebu`, `config.json` `cebu_location`, `linkedin_api.CEBU`).
 - **Jobs imported from the Sheet have no status history,** so analytics fall back to their current status for the funnel.
